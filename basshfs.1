@@ -1,0 +1,46 @@
+.TH "basshfs" "1" "2026" "basshfs 2.00" "User Commands"
+.SH "NAME"
+\fBbasshfs\fP \(em Bash-Accessible SSH File System
+.SH "SYNOPSIS"
+.nf
+Mount:   \fBeval "$(basshfs [USER@]HOST:[DIR] MOUNTPOINT [OPTIONS])"\fP
+Unmount: \fBeval "$(basshfs -u MOUNTPOINT)"\fP
+List:    \fBbasshfs -l\fP
+.fi
+.SH "DESCRIPTION"
+\fBbasshfs\fP exposes remote directories over SSH inside your active Bash
+shell without requiring FUSE kernel support. It creates shell aliases,
+functions, and tab-completion hooks for common file commands and routes
+remote file operations through a persistent background SFTP daemon using
+structured JSON IPC over a private \fI$HOME/.basshfs/sock\fP socket.
+.SH "REQUIREMENTS"
+Bash, OpenSSH (\fBssh\fP), and core \fBPerl v5.44+\fP (no external CPAN
+modules required), plus standard Unix tools (\fBcat\fP, \fBcmp\fP,
+\fBdiff\fP, \fBfile\fP, \fBgrep\fP, \fBwc\fP).
+.SH "USAGE"
+.IP "Mount"
+.nf
+\fBeval "$(basshfs host1:/home/user /mnt/host1)"\fP
+\fBeval "$(basshfs -s "ssh -J bastion1" host1:/data /mnt/host1)"\fP
+\fBeval "$(basshfs -ols="--color=always" host1:/data /mnt/host1)"\fP
+.fi
+.IP "Unmount"
+.nf
+\fBeval "$(basshfs -u /mnt/host1)"\fP
+.fi
+.IP "List"
+.nf
+\fBbasshfs -l\fP
+.fi
+.SH "SUPPORTED COMMANDS"
+\fBcat\fP, \fBcd\fP, \fBchgrp\fP, \fBchmod\fP, \fBchown\fP, \fBcmp\fP,
+\fBcp\fP (\fB-r\fP), \fBdf\fP (\fB-i\fP), \fBdiff\fP,
+\fBdu\fP (\fB-a\fP, \fB-b\fP, \fB-s\fP, \fB-L\fP), \fBfile\fP, \fBgrep\fP,
+\fBhead\fP (\fB-N\fP, \fB-n N\fP), \fBless\fP, \fBln\fP (\fB-s\fP),
+\fBls\fP (\fB-1\fP, \fB-d\fP, \fB-l\fP), \fBmkdir\fP, \fBmore\fP, \fBmount\fP,
+\fBmv\fP, \fBpwd\fP, \fBrm\fP (\fB-r\fP), \fBrmdir\fP,
+\fBtail\fP (\fB-N\fP, \fB-n N\fP), \fBtee\fP (\fB-a\fP),
+\fBtest\fP (\fB-b -c -d -e -f -g -h -k -L -p -r -s -S -u -w\fP),
+\fBtouch\fP (\fB-a\fP, \fB-m\fP), \fBwc\fP.
+.SH "SEE ALSO"
+bash(1), ssh(1), sftp(1)

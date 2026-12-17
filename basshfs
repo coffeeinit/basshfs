@@ -1,0 +1,1964 @@
+#!/usr/bin/env perl
+#
+# basshfs - Bash-Accessible SSH File System (Perl v5.44+)
+# Copyright (c) 2026 <Your Name>
+
+use v5.44;
+use Config;
+use Cwd qw(abs_path);
+use Fcntl qw(:mode);
+use File::Basename qw(basename dirname);
+use File::Copy qw(copy);
+use File::Path qw(make_path remove_tree);
+use File::Spec;
+use File::Spec::Unix;
+use File::Temp qw(tempfile);
+use Getopt::Long qw(GetOptionsFromArray :config bundling no_auto_abbrev no_ignore_case require_order);
+use IO::Socket::UNIX;
+use IPC::Open3;
+use JSON::PP qw(encode_json decode_json);
+use List::Util qw(min);
+use POSIX qw(setsid strftime WEXITSTATUS :sys_wait_h :errno_h);
+use Socket qw(AF_INET inet_aton);
+use Symbol qw(gensym);
+
+our $VERSION = '2.00';
+
+$SIG{PIPE} = 'IGNORE';
+$ENV{PATH} .= ($ENV{PATH} ? ':' : '')
+    . '/bin:/usr/bin:/usr/local/bin:/sbin:/usr/sbin:/usr/local/sbin';
+delete $ENV{SSH_ASKPASS};
+delete $ENV{DISPLAY};
+
+# ============================================================================
+# Options & Mount Parsing
+# ============================================================================
+
+my %opts = (
+    abs0   => abs_path($0) // $0,
+    base0  => basename($0),
+    sftp_d => ($ENV{HOME} // '/tmp') . '/.basshfs',
+    ssh    => 'ssh',
+    c      => 0,
+    l      => 0,
+    u      => 0,
+);
+$opts{sock} = "$opts{sftp_d}/sock";
+
+sub print_help ($prog) {
+    print <<"EOF";
+Mount:   eval "\$($prog [USER@]HOST:[DIR] MOUNTPOINT [OPTIONS])"
+Unmount: eval "\$($prog -u MOUNTPOINT)"
+List:    $prog -l
+
+Options:
+  -s CMDLINE   use CMDLINE instead of "ssh" to access remote host
+  -o CMD=OPTS  invoke supported command CMD with options OPTS
+  -h, --help   show this help message
+EOF
+}
+
+my $help = 0;
+my $parse_ok = GetOptionsFromArray(
+    \@ARGV,
+    \%opts,
+    'c',
+    'l',
+    'u',
+    'help|h' => \$help,
+    'ssh|s=s',
+    'o=s' => sub ($opt_name, $opt_val) {
+        my ($key, $val) = split(/=|\s+/, $opt_val, 2);
+        $val = shift @ARGV unless defined $val;
+        $opts{$opt_name . lc($key)} = " $val" if defined $key && defined $val;
+    },
+);
+
+if ($help
+    || !$parse_ok
+    || (!$opts{c}
+        && (($opts{l} && @ARGV != 0)
+            || ($opts{u} && @ARGV != 1)
+            || (!$opts{l} && !$opts{u} && @ARGV != 2))))
+{
+    print_help($opts{base0});
+    exit($parse_ok ? 0 : 1);
+}
+
+$opts{ssh} = uri_unescape($opts{ssh});
+
+if (-e $opts{sftp_d} && !-d $opts{sftp_d}) {
+    die "ERROR: $opts{sftp_d} exists and is not a directory\n";
+}
+if (!$opts{l} && !$opts{u} && !$opts{c} && -e $ARGV[1]) {
+    die qq{ERROR: mount point "$ARGV[1]" must not exist\n};
+}
+
+my %mounts = parse_mounts($ENV{BASSHFS_MOUNTS} // '');
+
+if ($opts{l}) {
+    for my $mp (sort keys %mounts) {
+        say "$mp on $mounts{$mp} (basshfs)";
+    }
+    exit 0;
+}
+
+# ============================================================================
+# Bash Alias / Function / Completion Generator
+# ============================================================================
+
+if (!$opts{c}) {
+    my $self_c  = sh_quote($opts{abs0}) . ' -c';
+    my @ng_cmds = qw(cat cd chgrp chmod chown cmp cp df diff du file ln ls mkdir
+                     mount mv pwd rm rmdir test touch);
+    my @cmds    = qw(grep head less more tail tee wc);
+
+    if ($opts{u}) {
+        my $mp_target = $ARGV[0];
+        delete $mounts{$mp_target};
+        my $env = join(',', map { "$_=$mounts{$_}" } sort keys %mounts);
+        print 'export BASSHFS_MOUNTS=' . sh_quote($env) . ' ; ';
+        if (!keys %mounts) {
+            system($opts{abs0}, '-c', 'exit');
+            print 'unset -f basshfs_cd ; ';
+            print 'unset -f basshfs_ng ; ';
+            print "unalias $_ 2>/dev/null ; " for (@cmds, @ng_cmds);
+            print 'export COMP_WORDBREAKS=${COMP_WORDBREAKS}: ; ';
+            print "complete -r $_ 2>/dev/null ; " for (@cmds, @ng_cmds);
+        }
+        print "\n";
+    } else {
+        my $remote_spec = $ARGV[0];
+        my $mountpoint  = $ARGV[1];
+        $mounts{$mountpoint} = $remote_spec;
+        my $env = join(',', map { "$_=$mounts{$_}" } sort keys %mounts);
+        my $ssh_arg = sh_quote(uri_escape($opts{ssh}));
+
+        print qq|basshfs_cd () { eval "\$($self_c -s $ssh_arg cd "\$@")"; local RC=\$?; set +f; return \$RC; } ; |;
+        print qq|basshfs_ng () { $self_c -s $ssh_arg "\$@"; local RC=\$?; set +f; return \$RC; } ; |;
+        for my $c (@ng_cmds) {
+            my $extra = $opts{"o$c"} // '';
+            print qq|alias $c='set -f; basshfs_ng $c$extra' ; |;
+        }
+        for my $c (@cmds) {
+            my $extra = $opts{"o$c"} // '';
+            print qq|alias $c='$self_c -s $ssh_arg $c$extra' ; |;
+        }
+        print q|alias cd='set -f; basshfs_cd' ; |;
+        for my $c (@cmds, @ng_cmds) {
+            print qq|complete -o default -o filenames -o nospace -C "$self_c -s $ssh_arg complete" $c ; |;
+        }
+        print 'export BASSHFS_MOUNTS=' . sh_quote($env) . " ;\n";
+    }
+    exit 0;
+}
+
+# ============================================================================
+# Client Pre-Dispatch
+# ============================================================================
+
+my $agent_sock = $ENV{SSH_AUTH_SOCK};
+
+if (@ARGV > 0) {
+    my $cmd = shift @ARGV;
+    my $i   = 0;
+    for (; $i < @ARGV; $i++) {
+        last if $ARGV[$i] !~ /^--?[\w-]+(?:=.*)?$/
+             && ($i != 0 || $cmd !~ /(?:^|\W)(?:chgrp|chown|chmod|grep)$/);
+    }
+
+    my $argv_mount = 0;
+    for (; $i < @ARGV; $i++) {
+        $ARGV[$i] =~ s/^~/$ENV{HOME}/ if defined $ENV{HOME};
+        if ($cmd ne 'complete' && $ARGV[$i] !~ m{^/}) {
+            $ARGV[$i] = ($ENV{PWD} // '/') . '/' . $ARGV[$i];
+        }
+        $ARGV[$i] = normalize_lexical_path($ARGV[$i]);
+        if ($cmd !~ /^(?:mv|rm|rmdir)$/) {
+            $ARGV[$i] = resolve_local_if_exists($ARGV[$i], \%mounts);
+        }
+
+        if ($cmd eq 'complete' && $i == 1) {
+            my $path = $ARGV[$i];
+            $path = ($ENV{PWD} // '/') . '/' . $path if $path !~ m{^/};
+            $path = normalize_lexical_path($path);
+            $argv_mount ||= defined map_mount($path, 0, \%mounts);
+            $ARGV[1] = $path;
+
+            my $match = 0;
+            for my $m (sort keys %mounts) {
+                if (index($m, $path) == 0 && substr($m, length($path)) !~ m{/}) {
+                    say "$m/";
+                    $match = 1;
+                }
+            }
+            if ($match) {
+                system('bash', '-c', 'compgen -o default -o filenames -o nospace -- "$1"', 'compgen', $path);
+            }
+        } elsif ($cmd ne 'complete' || ($i != 0 && $i != 2)) {
+            $argv_mount ||= defined map_mount($ARGV[$i], 0, \%mounts);
+        }
+    }
+
+    my $pwd = $ENV{PWD} // '/';
+    if ($cmd =~ /(?:^|\W)pwd$/) {
+        say $pwd;
+        exit 0;
+    } elsif (!$argv_mount
+        && (!defined(map_mount($pwd, 0, \%mounts))
+            || @ARGV == 0
+            || grep({ !/^(?:-|\.$)/ } @ARGV) == 0
+            || ($cmd =~ /(?:^|\W)complete$/ && defined($ARGV[1]) && $ARGV[1] =~ m{^/})
+            || ($cmd =~ /(?:^|\W)cd$/       && defined($ARGV[0]) && $ARGV[0] =~ m{^/})))
+    {
+        if ($cmd eq 'exit') {
+            # fall through to tell daemon to shut down
+        } elsif ($cmd eq 'mount') {
+            if (@ARGV == 0) {
+                system('mount');
+                for my $mp (sort keys %mounts) {
+                    say "$mp on $mounts{$mp} (basshfs)";
+                }
+            } else {
+                system('mount', @ARGV);
+            }
+            exit 0;
+        } elsif ($cmd =~ /(?:^|\W)(?:ls|du)$/ && defined(map_mount($pwd, 0, \%mounts))
+            && (@ARGV == 0 || grep({ !/^(?:-|\.$)/ } @ARGV) == 0))
+        {
+            push @ARGV, $pwd;
+        } elsif ($cmd =~ /(?:^|\W)df$/
+            && (@ARGV == 0 || grep({ !/^(?:-|\.$)/ } @ARGV) == 0))
+        {
+            # fall through so daemon reports both local and mounted remote df
+        } else {
+            exit 0 if $cmd =~ /(?:^|\W)complete$/;
+            unshift @ARGV, $cmd;
+            if ($cmd =~ /(?:^|\W)cd$/) {
+                my $target = $ARGV[1] // ($ENV{HOME} // '/');
+                say 'builtin cd ' . sh_quote($target);
+                exit 0;
+            }
+            @ARGV = map { my @g = glob($_); @g ? @g : $_ } @ARGV;
+            exit WEXITSTATUS(system(@ARGV));
+        }
+    } elsif ($cmd =~ /(?:^|\W)complete$/) {
+        @ARGV = ($ARGV[1]);
+    }
+
+    unshift @ARGV, $cmd;
+}
+
+# ============================================================================
+# Connect to or Spawn Daemon
+# ============================================================================
+
+ensure_private_dir($opts{sftp_d});
+ensure_private_dir("$opts{sftp_d}/empty");
+
+my $server = IO::Socket::UNIX->new(
+    Type => SOCK_STREAM,
+    Peer => $opts{sock},
+);
+
+if (!defined $server) {
+    unlink $opts{sock};
+    pipe(my $rpipe, my $wpipe) or die "pipe failed: $!\n";
+    my $pid = fork();
+    die "fork failed: $!\n" unless defined $pid;
+
+    if ($pid == 0) {
+        close $rpipe;
+        setsid();
+        open(STDIN,  '<', '/dev/null');
+        open(STDOUT, '>', '/dev/null');
+        open(STDERR, '>', '/dev/null');
+        run_daemon($wpipe);
+        exit 0;
+    }
+
+    close $wpipe;
+    my $ready = <$rpipe>;
+    close $rpipe;
+    $server = IO::Socket::UNIX->new(
+        Type => SOCK_STREAM,
+        Peer => $opts{sock},
+    ) or die "ERROR: cannot connect to basshfs daemon socket $opts{sock}: $!\n";
+}
+
+# ============================================================================
+# Client Request / Response Loop
+# ============================================================================
+
+binmode $server;
+$server->autoflush(1);
+
+print $server encode_json({
+    argv   => \@ARGV,
+    pwd    => $ENV{PWD} // '/',
+    agent  => $ENV{SSH_AUTH_SOCK},
+    mounts => $ENV{BASSHFS_MOUNTS} // '',
+}) . "\n";
+
+my $rc = 0;
+if (@ARGV && $ARGV[0] =~ /(?:^|\W)tee$/) {
+    binmode STDIN;
+    binmode STDOUT;
+    STDOUT->autoflush(1);
+    while (my $line = <STDIN>) {
+        print STDOUT $line;
+        print $server $line;
+    }
+    shutdown($server, 1);
+    while (my $resp = <$server>) {
+        chomp $resp;
+        next unless length $resp;
+        my $msg = eval { decode_json($resp) };
+        next unless ref $msg eq 'HASH';
+        if ($msg->{op} eq 'err') {
+            warn(($msg->{text} // 'error') . "\n");
+            $rc |= ($msg->{code} // 1);
+        }
+    }
+} else {
+    while (my $line = <$server>) {
+        chomp $line;
+        next unless length $line;
+        my $msg = eval { decode_json($line) };
+        next unless ref $msg eq 'HASH';
+        my $op = $msg->{op} // '';
+
+        if ($op eq 'echo') {
+            say($msg->{text} // '');
+        } elsif ($op eq 'err') {
+            warn(($msg->{text} // 'error') . "\n");
+            $rc |= ($msg->{code} // 1);
+        } elsif ($op eq 'bool') {
+            $rc |= ($msg->{ok} ? 0 : 1);
+        } elsif ($op eq 'cd') {
+            say 'builtin cd ' . sh_quote($msg->{dir}) . '; export PWD=' . sh_quote($msg->{pwd});
+        } elsif ($op eq 'exec') {
+            my $argv = $msg->{argv} // [];
+            if (@$argv) {
+                $rc |= WEXITSTATUS(system(@$argv));
+                unlink grep { /basshfs-/ } @$argv;
+            }
+        }
+    }
+}
+
+close $server;
+exit $rc;
+
+# ============================================================================
+# Daemon Main Loop
+# ============================================================================
+
+sub run_daemon ($wpipe) {
+    my $srv = IO::Socket::UNIX->new(
+        Type   => SOCK_STREAM,
+        Local  => $opts{sock},
+        Listen => 10,
+    );
+    if (!$srv) {
+        close $wpipe;
+        exit 1;
+    }
+    chmod 0600, $opts{sock};
+    print $wpipe "READY\n";
+    close $wpipe;
+
+    my %sftp_cache;
+    my @temp_cleanup;
+
+    while (my $client = $srv->accept()) {
+        binmode $client;
+        $client->autoflush(1);
+        my $hdr = <$client>;
+        if (!defined $hdr) {
+            close $client;
+            next;
+        }
+        chomp $hdr;
+        my $req = eval { decode_json($hdr) };
+        if (ref $req ne 'HASH' || ref $req->{argv} ne 'ARRAY') {
+            close $client;
+            next;
+        }
+
+        local @ARGV = @{$req->{argv}};
+        my $pwd = $req->{pwd} // '/';
+        $ENV{PWD}   = $pwd;
+        $agent_sock = $req->{agent};
+        %mounts     = parse_mounts($req->{mounts} // '');
+
+        if (@ARGV && $ARGV[0] eq 'exit') {
+            close $client;
+            last;
+        }
+
+        my %copts = (-argc => 0, -argv => []);
+        my $cmd   = $ARGV[0] // '';
+
+        for (my $i = 1; $i < @ARGV; $i++) {
+            if ($ARGV[$i] =~ /^--([\w-]+)$/) {
+                $copts{$1} = 1;
+            } elsif ($ARGV[$i] =~ /^--([\w-]+)=(.*)$/) {
+                $copts{$1} = $2;
+            } elsif ($ARGV[$i] =~ /^-(\d+)$/) {
+                $copts{$1} = 1;
+            } elsif ($ARGV[$i] =~ /^-(n)$/ && $cmd =~ /(?:^|\W)(?:head|tail)$/ && $i + 1 < @ARGV && $ARGV[$i + 1] =~ /^\d+$/) {
+                $copts{$ARGV[$i + 1]} = 1;
+                $i++;
+            } elsif ($ARGV[$i] =~ /^-([A-Za-z0-9]+)$/) {
+                $copts{$_} = 1 for split(//, $1);
+            } elsif (!defined $copts{-arg1} && $cmd =~ /(?:^|\W)(?:chgrp|chown|chmod|grep)$/) {
+                $copts{-arg1} = $ARGV[$i];
+            } else {
+                my $mapped = map_mount($ARGV[$i], 1, \%mounts);
+                my ($host, $path) = hostpath($mapped, \%sftp_cache);
+
+                if ($host eq 'localhost') {
+                    $ARGV[$i] = $path;
+                    if ($path !~ m{^/}) {
+                        ($host, $path) = hostpath($pwd, \%sftp_cache);
+                        $path .= '/' . $ARGV[$i] if $host ne 'localhost';
+                    }
+                }
+
+                if ($host ne 'localhost') {
+                    $path = File::Spec::Unix->canonpath($path);
+                    $path = '/' unless length $path;
+
+                    $copts{-arg} = splice(@ARGV, $i--, 1);
+
+                    if ($path =~ /[*?[]/ && $cmd !~ /(?:^|\W)(?:ls|complete)$/) {
+                        my $client_sftp = get_sftp($host, \%sftp_cache);
+                        my @glob = $client_sftp ? $client_sftp->glob_paths($path) : ();
+                        next unless @glob;
+                        $path = shift @glob;
+                        my @expanded = map { unmap_mount("$host:$_", \%mounts) } @glob;
+                        splice(@ARGV, $i + 1, 0, @expanded);
+                    }
+
+                    push @{$copts{-argv}}, "$host:$path";
+
+                    if ($cmd =~ /(?:^|\W)(cd|chgrp|chmod|chown|complete|df|du|head|ls|mkdir|rm|rmdir|tail|test|touch)$/) {
+                        my $subname = $1;
+                        $copts{-argsleft} = scalar(@ARGV) - $i - 1;
+                        dispatch_cmd($subname, $client, $host, $path, \%copts, \%sftp_cache, \@temp_cleanup);
+                        last if $subname eq 'cd';
+                    } elsif ($cmd !~ /(?:^|\W)(?:cp|ln|mv|tee)$/) {
+                        my ($fh, $tmp) = make_temp_file(basename($path), \@temp_cleanup);
+                        if ($cmd =~ /(?:^|\W)file$/) {
+                            my $sftp = get_sftp($host, \%sftp_cache);
+                            if ($sftp && defined(my $rfh = $sftp->open($path, SftpClient::FXF_READ))) {
+                                my $bytes = $sftp->read($rfh, 0, 4096) // '';
+                                print $fh $bytes;
+                                $sftp->close($rfh);
+                            }
+                            close $fh;
+                        } else {
+                            close $fh;
+                            my $sftp = get_sftp($host, \%sftp_cache);
+                            if (!$sftp || !$sftp->get($path, $tmp)) {
+                                send_err($client, $sftp ? $sftp->error : "SFTP connection failed for $host");
+                            }
+                        }
+                        splice(@ARGV, ++$i, 0, $tmp);
+                        $copts{-argc}++;
+                    }
+                } else {
+                    $copts{-argc}++;
+                    my @g = glob($ARGV[$i]);
+                    push @{$copts{-argv}}, (@g ? @g : $ARGV[$i]);
+                }
+            }
+        }
+
+        if ($cmd =~ /(?:^|\W)(cp|ln|mv|tee)$/) {
+            dispatch_multi($1, $client, \%copts, \%sftp_cache, \@temp_cleanup);
+        }
+        if (!@{$copts{-argv}} && $cmd =~ /(?:^|\W)df$/) {
+            cmd_df($client, 'localhost', undef, \%copts, \%sftp_cache);
+            for my $m (sort keys %mounts) {
+                my ($h, $p) = hostpath($mounts{$m}, \%sftp_cache);
+                cmd_df($client, $h, $p, \%copts, \%sftp_cache);
+            }
+        }
+        if ($copts{-argc} || ($copts{-arg1} && $cmd =~ /(?:^|\W)grep$/)) {
+            if ($cmd =~ /(?:^|\W)ls$/) {
+                send_echo($client, '');
+                send_echo($client, "$ARGV[-1]:") if $copts{-argc} == 1 && -d $ARGV[-1];
+            }
+            @ARGV = map { my @g = glob($_); @g ? @g : $_ } @ARGV;
+            send_exec($client, \@ARGV);
+        }
+
+        close $client;
+    }
+
+    for my $f (@temp_cleanup) {
+        unlink $f if -f $f;
+    }
+    $_->disconnect for values %sftp_cache;
+    close $srv;
+    unlink $opts{sock};
+    rmdir "$opts{sftp_d}/empty";
+    rmdir $opts{sftp_d};
+}
+
+# ============================================================================
+# Virtual Command Handlers
+# ============================================================================
+
+sub dispatch_cmd ($name, $client, $host, $path, $copts, $cache, $tmp_list) {
+    return cmd_cd($client, $host, $path, $cache)                    if $name eq 'cd';
+    return cmd_chown($client, $host, $path, $copts, 1, $cache)      if $name eq 'chgrp';
+    return cmd_chmod($client, $host, $path, $copts, $cache)         if $name eq 'chmod';
+    return cmd_chown($client, $host, $path, $copts, 0, $cache)      if $name eq 'chown';
+    return cmd_complete($client, $host, $path, $copts, $cache, $tmp_list) if $name eq 'complete';
+    return cmd_df($client, $host, $path, $copts, $cache)            if $name eq 'df';
+    return cmd_du($client, $host, $path, $copts, $cache)            if $name eq 'du';
+    return cmd_head($client, $host, $path, $copts, $cache, $tmp_list) if $name eq 'head';
+    return cmd_ls($client, $host, $path, $copts, $cache)            if $name eq 'ls';
+    return cmd_mkdir($client, $host, $path, $cache)                 if $name eq 'mkdir';
+    return cmd_rm($client, $host, $path, $copts, $cache)            if $name eq 'rm';
+    return cmd_rmdir($client, $host, $path, $cache)                 if $name eq 'rmdir';
+    return cmd_tail($client, $host, $path, $copts, $cache, $tmp_list) if $name eq 'tail';
+    return cmd_test($client, $host, $path, $copts, $cache)          if $name eq 'test';
+    return cmd_touch($client, $host, $path, $copts, $cache)         if $name eq 'touch';
+}
+
+sub dispatch_multi ($name, $client, $copts, $cache, $tmp_list) {
+    return cmd_mv($client, $copts, 1, $cache, $tmp_list) if $name eq 'cp';
+    return cmd_mv($client, $copts, 0, $cache, $tmp_list) if $name eq 'mv';
+    return cmd_ln($client, $copts, $cache)               if $name eq 'ln';
+    return cmd_tee($client, $copts, $cache)              if $name eq 'tee';
+}
+
+sub cmd_cd ($client, $host, $path, $cache) {
+    my $sftp  = get_sftp($host, $cache);
+    my $attrs = $sftp ? $sftp->stat($path) : undef;
+    $path =~ s{/+$}{};
+    $path = '/' unless length $path;
+    if (!$attrs) {
+        send_err($client, "$host:$path: No such file or directory");
+    } elsif (!S_ISDIR($attrs->{perm} // 0)) {
+        send_err($client, "$host:$path: Not a directory");
+    } else {
+        send_json($client, {
+            op  => 'cd',
+            dir => "$opts{sftp_d}/empty",
+            pwd => unmap_mount("$host:$path", \%mounts),
+        });
+    }
+}
+
+sub cmd_chmod ($client, $host, $path, $copts, $cache) {
+    my $sftp = get_sftp($host, $cache);
+    my $mode = $copts->{-arg1} // '';
+    if ($mode !~ /^[0-7]+$/) {
+        send_err($client, "chmod: invalid numeric mode '$mode'");
+        return;
+    }
+    if (!$sftp || !$sftp->setstat($path, { perm => oct($mode) })) {
+        send_err($client, $sftp ? $sftp->error : "chmod failed");
+    }
+}
+
+sub cmd_chown ($client, $host, $path, $copts, $is_chgrp, $cache) {
+    my $sftp = get_sftp($host, $cache);
+    return send_err($client, "SFTP connection failed for $host") unless $sftp;
+
+    if (!defined $copts->{-uid} && !defined $copts->{-gid}) {
+        my ($user, $group);
+        my $spec = $copts->{-arg1} // '';
+        if ($is_chgrp) {
+            $group = $spec;
+        } elsif ($spec =~ /^([^:]*):([^:]*)$/) {
+            ($user, $group) = (length($1) ? $1 : undef, length($2) ? $2 : undef);
+        } else {
+            $user = $spec;
+        }
+
+        if (defined $group) {
+            if ($group =~ /^\d+$/) {
+                $copts->{-gid} = int($group);
+            } else {
+                $copts->{-gid} = lookup_remote_id($sftp, '/etc/group', $group);
+                return send_err($client, "Invalid group: $group") unless defined $copts->{-gid};
+            }
+        }
+        if (defined $user) {
+            if ($user =~ /^\d+$/) {
+                $copts->{-uid} = int($user);
+            } else {
+                $copts->{-uid} = lookup_remote_id($sftp, '/etc/passwd', $user);
+                return send_err($client, "Invalid user: $user") unless defined $copts->{-uid};
+            }
+        }
+    }
+
+    my $attrs = $sftp->stat($path);
+    return send_err($client, "$path: No such file or directory") unless $attrs;
+
+    my $uid = $copts->{-uid} // $attrs->{uid} // 0;
+    my $gid = $copts->{-gid} // $attrs->{gid} // 0;
+    if (!$sftp->setstat($path, { uid => $uid, gid => $gid })) {
+        send_err($client, $sftp->error);
+    }
+}
+
+sub lookup_remote_id ($sftp, $file, $name) {
+    my $content = $sftp->get_content($file) // return undef;
+    for my $line (split /\n/, $content) {
+        if ($line =~ /^\Q$name\E:[^:]*:(\d+)/) {
+            return int($1);
+        }
+    }
+    return undef;
+}
+
+sub cmd_complete ($client, $host, $path, $copts, $cache, $tmp_list) {
+    my $sftp = get_sftp($host, $cache) or return;
+    $path .= '/' if ($copts->{-arg} // '') =~ m{/$};
+    my @entries = $sftp->glob_entries("$path*", follow_links => 1);
+    my @out;
+    for my $e (@entries) {
+        my $suffix = substr($e->{filename}, length($path));
+        my $item   = ($copts->{-arg} // '') . unmap_mount($suffix, \%mounts);
+        $item .= '/' if S_ISDIR($e->{a}{perm} // 0);
+        push @out, $item;
+    }
+    send_echo($client, $_) for sort @out;
+}
+
+sub cmd_df ($client, $host, $path, $copts, $cache) {
+    if ($host eq 'localhost') {
+        return if $^O eq 'MSWin32';
+        my $flags = $copts->{i} ? '-Pki' : '-Pk';
+        my @cmd   = defined($path) ? ('df', $flags, $path) : ('df', $flags);
+        my $out   = '';
+        eval {
+            local $SIG{ALRM} = sub { die "timeout\n" };
+            alarm 15;
+            open(my $fh, '-|', @cmd) or die "df failed\n";
+            local $/ = undef;
+            $out = <$fh> // '';
+            close $fh;
+            alarm 0;
+        };
+        alarm 0;
+        if (!$@ && length $out) {
+            my @lines = split /\r?\n/, $out;
+            shift @lines if @{$copts->{-argv}} != 1 && @lines > 1;
+            send_echo($client, $_) for @lines;
+        }
+        return;
+    }
+
+    my $sftp = get_sftp($host, $cache);
+    my $df   = $sftp ? $sftp->statvfs($path) : undef;
+    if (!$df) {
+        send_err($client, "Statvfs is not supported by target SFTP server ($host)");
+        return;
+    }
+
+    my ($fs, $mount) = ('?', $path);
+    for my $m (sort keys %mounts) {
+        my $d = $mounts{$m};
+        if ("$host:$path" =~ /^\Q$d\E(\/.*)?$/) {
+            ($fs, $mount) = ($d, $m);
+            last;
+        }
+    }
+
+    if ($copts->{i}) {
+        if (@{$copts->{-argv}} == 1) {
+            send_echo($client, sprintf('%-24s %10s %10s %10s %5s %s',
+                'Filesystem', 'Inodes', 'IUsed', 'IFree', 'IUse%', 'Mounted on'));
+        }
+        my $total = $df->{files} || 1;
+        my $used  = $df->{files} - $df->{ffree};
+        my $pct   = int(100 * $used / $total);
+        send_echo($client, sprintf('%-24s %10d %10d %10d %4d%% %s',
+            $fs, $df->{files}, $used, $df->{ffree}, $pct, $mount));
+    } else {
+        if (@{$copts->{-argv}} == 1) {
+            send_echo($client, sprintf('%-24s %12s %12s %12s %5s %s',
+                'Filesystem', '1K-blocks', 'Used', 'Available', 'Use%', 'Mounted on'));
+        }
+        my $scale = ($df->{bsize} || 1024) / 1024.0;
+        my $total = int($scale * $df->{blocks});
+        my $free  = int($scale * $df->{bfree});
+        my $avail = int($scale * $df->{bavail});
+        my $used  = $total - $free;
+        my $pct   = $total > 0 ? int(100 * $used / $total) : 0;
+        send_echo($client, sprintf('%-24s %12d %12d %12d %4d%% %s',
+            $fs, $total, $used, $avail, $pct, $mount));
+    }
+}
+
+sub cmd_du ($client, $host, $path, $copts, $cache) {
+    my $sftp = get_sftp($host, $cache) or return send_err($client, "SFTP connection failed for $host");
+    my $dmin = ($path =~ tr/\///);
+    my @dirs  = ($path);
+    my @sizes = (0);
+    my $dprev = 0;
+
+    $sftp->find($path,
+        follow_links => ($copts->{L} ? 1 : 0),
+        ordered      => 1,
+        wanted       => sub ($entry) {
+            my $name = $entry->{filename};
+            my $perm = $entry->{a}{perm} // 0;
+            my $size = $entry->{a}{size} // 0;
+            if (!$copts->{b}) {
+                $size = int(($size + 1023) / 1024);
+                $size = S_ISDIR($perm) ? 4 * int($size / 4) : 4 * int(($size + 3) / 4);
+            }
+            my $dcurr = ($name =~ tr/\///) - $dmin;
+            if (!$copts->{s}) {
+                for (my $i = $dprev - 1; $i >= $dcurr; $i--) {
+                    send_echo($client, "$sizes[$i]\t" . unmap_mount("$host:$dirs[$i]", \%mounts));
+                }
+            }
+            if (S_ISDIR($perm)) {
+                $dirs[$dcurr]  = $name;
+                $sizes[$dcurr] = 0;
+            } elsif ($copts->{a}) {
+                send_echo($client, "$size\t" . unmap_mount("$host:$name", \%mounts));
+            }
+            $sizes[$_] += $size for (0 .. $dcurr);
+            $dprev = $dcurr;
+        },
+    );
+    send_echo($client, "$sizes[0]\t" . unmap_mount("$host:$dirs[0]", \%mounts));
+}
+
+sub cmd_head ($client, $host, $path, $copts, $cache, $tmp_list) {
+    my $sftp = get_sftp($host, $cache) or return send_err($client, "SFTP connection failed for $host");
+    my $n = (grep { /^\d+$/ } keys %$copts)[0] // 10;
+    my $rfh = $sftp->open($path, SftpClient::FXF_READ);
+    if (!$rfh) {
+        send_err($client, $sftp->error);
+        return;
+    }
+    my ($fh, $tmp) = make_temp_file('head', $tmp_list);
+    my $buf = '';
+    my $off = 0;
+    my $lines = 0;
+    while ($lines < $n) {
+        my $chunk = $sftp->read($rfh, $off, 16384);
+        last unless defined($chunk) && length($chunk);
+        $off += length($chunk);
+        $buf .= $chunk;
+        while ((my $idx = index($buf, "\n")) >= 0) {
+            print $fh substr($buf, 0, $idx + 1, '');
+            $lines++;
+            last if $lines >= $n;
+        }
+    }
+    print $fh $buf if $lines < $n && length $buf;
+    close $fh;
+    $sftp->close($rfh);
+    send_exec($client, ['cat', $tmp]);
+}
+
+sub cmd_tail ($client, $host, $path, $copts, $cache, $tmp_list) {
+    my $sftp = get_sftp($host, $cache) or return send_err($client, "SFTP connection failed for $host");
+    my $n = (grep { /^\d+$/ } keys %$copts)[0] // 10;
+    my $attrs = $sftp->stat($path);
+    my $rfh   = $sftp->open($path, SftpClient::FXF_READ);
+    if (!$rfh || !$attrs) {
+        send_err($client, $sftp->error);
+        return;
+    }
+    my $size = $attrs->{size} // 0;
+    my $off  = $size > 65536 ? $size - 65536 : 0;
+    my $data = '';
+    while ($off > 0 || $off < $size) {
+        $data = '';
+        my $cur = $off;
+        while ($cur < $size) {
+            my $chunk = $sftp->read($rfh, $cur, 32768);
+            last unless defined($chunk) && length($chunk);
+            $data .= $chunk;
+            $cur  += length($chunk);
+        }
+        my $nl = ($data =~ tr/\n//);
+        last if $off == 0 || $nl > $n;
+        $off = $off > 65536 ? $off - 65536 : 0;
+    }
+    $sftp->close($rfh);
+
+    my @lines = split /(?<=\n)/, $data;
+    splice(@lines, 0, @lines - $n) if @lines > $n;
+    my ($fh, $tmp) = make_temp_file('tail', $tmp_list);
+    print $fh @lines;
+    close $fh;
+    send_exec($client, ['cat', $tmp]);
+}
+
+sub cmd_ln ($client, $copts, $cache) {
+    $copts->{-argc} = 0;
+    my @args = @{$copts->{-argv}};
+    return send_err($client, 'ln: missing operand') if @args < 2;
+    my $dpath0 = pop @args;
+    my ($dhost, $droot) = hostpath($dpath0, $cache);
+
+    if ($dhost ne 'localhost') {
+        my $sftp  = get_sftp($dhost, $cache) or return send_err($client, "SFTP connection failed for $dhost");
+        my $attrs = $sftp->stat($droot);
+        for my $spath0 (@args) {
+            my $dpath = $droot;
+            $dpath .= '/' . basename($spath0) if $attrs && S_ISDIR($attrs->{perm} // 0);
+            my ($shost, $spath) = hostpath($spath0, $cache);
+            if ($shost ne 'localhost') {
+                my $target = ($shost eq $dhost) ? $spath : $spath0;
+                $sftp->symlink($target, $dpath) or send_err($client, $sftp->error);
+            } else {
+                send_err($client, 'Cannot link remote file to local file');
+            }
+        }
+    } else {
+        for my $spath (@args) {
+            next unless hostpath($spath, $cache) ne 'localhost';
+            my $dpath = $droot;
+            $dpath .= '/' . basename($spath) if -d $droot;
+            symlink($spath, $dpath) or send_err($client, "ln: $!");
+        }
+    }
+}
+
+sub cmd_ls ($client, $host, $path, $copts, $cache) {
+    my $sftp = get_sftp($host, $cache) or return send_err($client, "SFTP connection failed for $host");
+    my @glob = $copts->{d}
+        ? $sftp->glob_entries($path)
+        : $sftp->glob_entries($path, follow_links => 1);
+
+    my $rpath = "$host:$path";
+    if (!@glob) {
+        send_err($client, "$rpath: No such file or directory");
+        return;
+    }
+
+    if ($copts->{-vargc}) {
+        send_echo($client, '');
+        send_echo($client, "$rpath:");
+    } elsif ($copts->{-argc} || ($copts->{-argsleft} // 0) > 0) {
+        send_echo($client, "$rpath:");
+    }
+    $copts->{-vargc}++;
+
+    my @direct;
+    my @dirs;
+    for my $e (@glob) {
+        if (!$copts->{d} && S_ISDIR($e->{a}{perm} // 0)) {
+            push @dirs, $e->{filename};
+        } else {
+            if ($copts->{l} && S_ISLNK($e->{a}{perm} // 0)) {
+                $e->{link} = $sftp->readlink($e->{filename});
+            }
+            push @direct, $e;
+        }
+    }
+
+    emit_ls_entries($client, \@direct, 0, $copts);
+
+    for my $idx (0 .. $#dirs) {
+        my $d = $dirs[$idx];
+        if (@glob > 1 || @dirs > 1) {
+            send_echo($client, '') if $idx > 0 || @direct > 0;
+            send_echo($client, "$d:");
+        }
+        my @sub = $sftp->glob_entries("$d/*");
+        for my $e (@sub) {
+            if ($copts->{l} && S_ISLNK($e->{a}{perm} // 0)) {
+                $e->{link} = $sftp->readlink($e->{filename});
+            }
+        }
+        emit_ls_entries($client, \@sub, 1, $copts);
+    }
+}
+
+sub emit_ls_entries ($client, $entries, $base_only, $copts) {
+    return unless @$entries;
+    my @sorted = sort { basename($a->{filename}) cmp basename($b->{filename}) } @$entries;
+    if ($copts->{l} || $copts->{1}) {
+        for my $e (@sorted) {
+            send_echo($client, format_ls_entry($e, $base_only, $copts->{l}));
+        }
+    } else {
+        my @names = map { $base_only ? basename($_->{filename}) : $_->{filename} } @sorted;
+        send_echo($client, join('  ', @names));
+    }
+}
+
+sub format_ls_entry ($e, $base_only, $long) {
+    my $name = $base_only ? basename($e->{filename}) : $e->{filename};
+    return $name unless $long;
+    my $a = $e->{a};
+    $name .= " -> $e->{link}" if defined $e->{link};
+    my $uid  = $a->{uid} // 0;
+    my $gid  = $a->{gid} // 0;
+    my $user = getpwuid($uid) // $uid;
+    my $grp  = getgrgid($gid) // $gid;
+    return sprintf('%10s %4d %-8s %-8s %9d %12s %s',
+        format_mode($a->{perm} // 0), 1, $user, $grp, ($a->{size} // 0),
+        strftime('%b %d  %Y', localtime($a->{mtime} // 0)), $name);
+}
+
+sub format_mode ($mode) {
+    my @perms = qw(--- --x -w- -wx r-- r-x rw- rwx);
+    my @ftype = ('', 'p', 'c', '?', 'd', '?', 'b', '?', '-', '?', 'l', '?', 's', '?', '?', '?');
+    my $ft    = $ftype[($mode & 0170000) >> 12] // '?';
+    my @p     = @perms[($mode & 0700) >> 6, ($mode & 0070) >> 3, $mode & 0007];
+    my $setid = ($mode & 07000) >> 9;
+    $p[2] =~ s/([-x])$/$1 eq 'x' ? 't' : 'T'/e if $setid & 01;
+    $p[0] =~ s/([-x])$/$1 eq 'x' ? 's' : 'S'/e if $setid & 04;
+    $p[1] =~ s/([-x])$/$1 eq 'x' ? 's' : 'S'/e if $setid & 02;
+    return join('', $ft, @p);
+}
+
+sub cmd_mkdir ($client, $host, $path, $cache) {
+    my $sftp  = get_sftp($host, $cache) or return send_err($client, "SFTP connection failed for $host");
+    my $attrs = $sftp->stat($path);
+    if ($attrs && !S_ISDIR($attrs->{perm} // 0)) {
+        send_err($client, 'File exists');
+    } elsif (!$attrs && !$sftp->mkdir($path)) {
+        send_err($client, $sftp->error);
+    }
+}
+
+sub cmd_mv ($client, $copts, $is_cp, $cache, $tmp_list) {
+    my @args = @{$copts->{-argv}};
+    if (@args < 2) {
+        send_err($client, 'usage: ' . ($is_cp ? 'cp' : 'mv') . ' src ... dst');
+        return;
+    }
+    my $rec    = $copts->{r} || $copts->{R};
+    my $dpath0 = pop @args;
+    my ($dhost, $droot) = hostpath($dpath0, $cache);
+
+    if ($dhost ne 'localhost') {
+        $copts->{-argc} = 0;
+        my $dsftp  = get_sftp($dhost, $cache) or return send_err($client, "SFTP connection failed for $dhost");
+        my $dattrs = $dsftp->stat($droot);
+
+        for my $src (@args) {
+            my $dst = $droot;
+            $dst .= '/' . basename($src) if $dattrs && S_ISDIR($dattrs->{perm} // 0);
+            my ($shost, $spath) = hostpath($src, $cache);
+
+            if ($shost ne 'localhost') {
+                my $ssftp  = get_sftp($shost, $cache) or next;
+                my $sattrs = $ssftp->stat($spath);
+                if (!$sattrs) {
+                    send_err($client, "$spath: No such file or directory");
+                    next;
+                }
+                if (!$is_cp && $shost eq $dhost) {
+                    $ssftp->rename($spath, $dst) or send_err($client, $ssftp->error);
+                    next;
+                }
+                my ($fh, $tmp) = make_temp_file('xfer', $tmp_list);
+                close $fh;
+                unlink $tmp;
+
+                if (S_ISDIR($sattrs->{perm} // 0)) {
+                    if ($is_cp && !$rec) {
+                        send_err($client, "$spath is a directory");
+                        next;
+                    }
+                    if ($ssftp->rget($spath, $tmp) && $dsftp->rput($tmp, $dst)) {
+                        $ssftp->rremove($spath) unless $is_cp;
+                    } else {
+                        send_err($client, $ssftp->error || $dsftp->error);
+                    }
+                    remove_tree($tmp);
+                } else {
+                    if ($ssftp->get($spath, $tmp) && $dsftp->put($tmp, $dst)) {
+                        $ssftp->remove($spath) unless $is_cp;
+                    } else {
+                        send_err($client, $ssftp->error || $dsftp->error);
+                    }
+                    unlink $tmp;
+                }
+            } else {
+                if (!-e $spath) {
+                    send_err($client, "$spath: No such file or directory");
+                    next;
+                } elsif (-d $spath) {
+                    if ($is_cp && !$rec) {
+                        send_err($client, "$spath is a directory");
+                        next;
+                    }
+                    if ($dsftp->rput($spath, $dst)) {
+                        remove_tree($spath) unless $is_cp;
+                    } else {
+                        send_err($client, $dsftp->error);
+                    }
+                } else {
+                    if ($dsftp->put($spath, $dst)) {
+                        unlink $spath unless $is_cp;
+                    } else {
+                        send_err($client, $dsftp->error);
+                    }
+                }
+            }
+        }
+    } else {
+        $copts->{-argc} = 0 if $copts->{-argc} == 1;
+        for my $src (@args) {
+            my $dst = $droot;
+            $dst .= '/' . basename($src) if -d $droot;
+            my ($shost, $spath) = hostpath($src, $cache);
+
+            if ($shost ne 'localhost') {
+                my $ssftp  = get_sftp($shost, $cache) or next;
+                my $sattrs = $ssftp->stat($spath);
+                if (!$sattrs) {
+                    send_err($client, "$spath: No such file or directory");
+                    next;
+                }
+                if (S_ISDIR($sattrs->{perm} // 0)) {
+                    if ($is_cp && !$rec) {
+                        send_err($client, "$spath is a directory");
+                        next;
+                    }
+                    if ($ssftp->rget($spath, $dst)) {
+                        $ssftp->rremove($spath) unless $is_cp;
+                    } else {
+                        send_err($client, $ssftp->error);
+                    }
+                } else {
+                    if ($ssftp->get($spath, $dst)) {
+                        $ssftp->remove($spath) unless $is_cp;
+                    } else {
+                        send_err($client, $ssftp->error);
+                    }
+                }
+            } else {
+                if (!-e $spath) {
+                    send_err($client, "$spath: No such file or directory");
+                    next;
+                } elsif (-d $spath) {
+                    if ($is_cp && !$rec) {
+                        send_err($client, "$spath is a directory");
+                        next;
+                    }
+                    copy_tree_local($spath, $dst);
+                    remove_tree($spath) unless $is_cp;
+                } else {
+                    if (copy($spath, $dst)) {
+                        unlink $spath unless $is_cp;
+                    } else {
+                        send_err($client, "cp/mv failed: $!");
+                    }
+                }
+            }
+        }
+    }
+}
+
+sub copy_tree_local ($src, $dst) {
+    make_path($dst) unless -d $dst;
+    opendir(my $dh, $src) or return;
+    while (defined(my $entry = readdir $dh)) {
+        next if $entry eq '.' || $entry eq '..';
+        my $s = "$src/$entry";
+        my $d = "$dst/$entry";
+        if (-d $s) {
+            copy_tree_local($s, $d);
+        } else {
+            copy($s, $d);
+        }
+    }
+    closedir $dh;
+}
+
+sub cmd_rm ($client, $host, $path, $copts, $cache) {
+    my $sftp = get_sftp($host, $cache) or return send_err($client, "SFTP connection failed for $host");
+    my $ok = ($copts->{r} || $copts->{R}) ? $sftp->rremove($path) : $sftp->remove($path);
+    send_err($client, $sftp->error) unless $ok;
+}
+
+sub cmd_rmdir ($client, $host, $path, $cache) {
+    my $sftp = get_sftp($host, $cache) or return send_err($client, "SFTP connection failed for $host");
+    $sftp->rmdir($path) or send_err($client, $sftp->error);
+}
+
+sub cmd_tee ($client, $copts, $cache) {
+    $copts->{-argc} = 0;
+    my @targets;
+    my $flags = SftpClient::FXF_WRITE | SftpClient::FXF_CREAT;
+    $flags |= SftpClient::FXF_TRUNC unless $copts->{a};
+
+    for my $arg (@{$copts->{-argv}}) {
+        my ($host, $path) = hostpath($arg, $cache);
+        if ($host ne 'localhost') {
+            my $sftp = get_sftp($host, $cache);
+            if ($sftp && defined(my $rfh = $sftp->open($path, $flags))) {
+                my $off = 0;
+                if ($copts->{a}) {
+                    my $st = $sftp->stat($path);
+                    $off = $st ? ($st->{size} // 0) : 0;
+                }
+                push @targets, { kind => 'sftp', sftp => $sftp, rfh => $rfh, off => $off };
+            } else {
+                send_err($client, $sftp ? $sftp->error : "tee: cannot open $arg");
+            }
+        } else {
+            my $mode = $copts->{a} ? '>>' : '>';
+            if (open(my $fh, $mode, $path)) {
+                binmode $fh;
+                push @targets, { kind => 'local', fh => $fh };
+            } else {
+                send_err($client, "tee: $path: $!");
+            }
+        }
+    }
+
+    while (1) {
+        my $buf = '';
+        my $n = sysread($client, $buf, 16384);
+        last if !defined($n) || $n == 0;
+        for my $t (@targets) {
+            if ($t->{kind} eq 'local') {
+                print { $t->{fh} } $buf;
+            } else {
+                $t->{sftp}->write($t->{rfh}, $t->{off}, $buf);
+                $t->{off} += length($buf);
+            }
+        }
+    }
+
+    for my $t (@targets) {
+        if ($t->{kind} eq 'local') {
+            close $t->{fh};
+        } else {
+            $t->{sftp}->close($t->{rfh});
+        }
+    }
+}
+
+sub cmd_test ($client, $host, $path, $copts, $cache) {
+    my $sftp  = get_sftp($host, $cache);
+    my $attrs = $sftp ? ($copts->{h} || $copts->{L} ? $sftp->lstat($path) : $sftp->stat($path)) : undef;
+    my $true  = 0;
+
+    if ($attrs) {
+        my $perm = $attrs->{perm} // 0;
+        my $size = $attrs->{size} // 0;
+        if (($copts->{b} && S_ISBLK($perm))
+            || ($copts->{c} && S_ISCHR($perm))
+            || ($copts->{d} && S_ISDIR($perm))
+            || $copts->{e}
+            || ($copts->{f} && S_ISREG($perm))
+            || ($copts->{g} && ($perm & S_ISGID))
+            || ($copts->{h} && S_ISLNK($perm))
+            || ($copts->{k} && ($perm & S_ISVTX))
+            || ($copts->{p} && S_ISFIFO($perm) && !S_ISSOCK($perm))
+            || ($copts->{s} && $size > 0)
+            || ($copts->{u} && ($perm & S_ISUID))
+            || ($copts->{L} && S_ISLNK($perm))
+            || ($copts->{S} && S_ISSOCK($perm)))
+        {
+            $true = 1;
+        } elsif ($copts->{r}) {
+            if (defined(my $rfh = $sftp->open($path, SftpClient::FXF_READ))) {
+                $sftp->close($rfh);
+                $true = 1;
+            }
+        } elsif ($copts->{w}) {
+            if (defined(my $rfh = $sftp->open($path, SftpClient::FXF_WRITE))) {
+                $sftp->close($rfh);
+                $true = 1;
+            }
+        }
+    }
+
+    send_json($client, { op => 'bool', ok => ($true ? 1 : 0) });
+}
+
+sub cmd_touch ($client, $host, $path, $copts, $cache) {
+    my $sftp  = get_sftp($host, $cache) or return send_err($client, "SFTP connection failed for $host");
+    my $attrs = $sftp->stat($path);
+    if (!$attrs) {
+        my $rfh = $sftp->open($path, SftpClient::FXF_CREAT | SftpClient::FXF_WRITE);
+        if (!$rfh) {
+            send_err($client, $sftp->error);
+        } else {
+            $sftp->close($rfh);
+        }
+    } else {
+        my $now   = time();
+        my $atime = ($copts->{a} || !$copts->{m}) ? $now : ($attrs->{atime} // $now);
+        my $mtime = ($copts->{m} || !$copts->{a}) ? $now : ($attrs->{mtime} // $now);
+        $sftp->setstat($path, { atime => $atime, mtime => $mtime })
+            or send_err($client, $sftp->error);
+    }
+}
+
+# ============================================================================
+# Utility Helpers
+# ============================================================================
+
+sub send_json ($client, $obj) {
+    print $client encode_json($obj) . "\n";
+}
+
+sub send_echo ($client, $text) {
+    send_json($client, { op => 'echo', text => $text });
+}
+
+sub send_err ($client, $text, $code = 1) {
+    send_json($client, { op => 'err', text => $text, code => $code });
+}
+
+sub send_exec ($client, $argv_ref) {
+    send_json($client, { op => 'exec', argv => $argv_ref });
+}
+
+sub make_temp_file ($tag, $tmp_list) {
+    $tag =~ s/[^A-Za-z0-9._-]/_/g;
+    my ($fh, $path) = tempfile("basshfs-${tag}-XXXXXXXX", DIR => $opts{sftp_d}, UNLINK => 0);
+    binmode $fh;
+    push @$tmp_list, $path;
+    return ($fh, $path);
+}
+
+sub ensure_private_dir ($dir) {
+    if (!-d $dir) {
+        mkdir($dir, 0700) or die "ERROR: cannot create $dir: $!\n";
+    }
+    chmod 0700, $dir;
+}
+
+sub parse_mounts ($str) {
+    my %m;
+    for my $item (split /,/, $str) {
+        if ($item =~ /^([^=]+)=(.+)$/) {
+            $m{$1} = $2;
+        }
+    }
+    return %m;
+}
+
+sub map_mount ($path, $orig, $mounts_ref) {
+    $path = ($ENV{PWD} // '/') . '/' . $path if $path !~ m{^/};
+    for my $m (sort { length($b) <=> length($a) } keys %$mounts_ref) {
+        my $d = $mounts_ref->{$m};
+        if ($path eq $m) {
+            return $d;
+        } elsif (index($path, "$m/") == 0) {
+            return $d . substr($path, length($m));
+        }
+    }
+    return $orig ? $path : undef;
+}
+
+sub unmap_mount ($path, $mounts_ref) {
+    for my $m (sort { length($mounts_ref->{$b}) <=> length($mounts_ref->{$a}) } keys %$mounts_ref) {
+        my $d = $mounts_ref->{$m};
+        if ($path eq $d) {
+            return $m;
+        } elsif (index($path, "$d/") == 0) {
+            return $m . substr($path, length($d));
+        }
+    }
+    return $path;
+}
+
+sub normalize_lexical_path ($path) {
+    my $is_abs = ($path =~ m{^/}) ? 1 : 0;
+    my @parts  = split m{/+}, $path;
+    my @out;
+    for my $p (@parts) {
+        next if $p eq '' || $p eq '.';
+        if ($p eq '..') {
+            pop @out if @out;
+        } else {
+            push @out, $p;
+        }
+    }
+    return ($is_abs ? '/' : '') . join('/', @out);
+}
+
+sub resolve_local_if_exists ($path, $mounts_ref) {
+    return $path if defined map_mount($path, 0, $mounts_ref);
+    return abs_path($path) // $path if -e $path;
+    my $dir  = dirname($path);
+    my $base = basename($path);
+    my $rdir = abs_path($dir);
+    return defined($rdir) ? ($rdir eq '/' ? "/$base" : "$rdir/$base") : $path;
+}
+
+sub hostpath ($arg, $cache) {
+    if ($arg =~ /^([\w@.-]+):(.*)$/s) {
+        my ($h, $p) = ($1, $2);
+        if ($h ne 'file' && $p !~ m{^//}) {
+            $p =~ s{^~/+}{};
+            if ($p !~ m{^/}) {
+                my $sftp = get_sftp($h, $cache);
+                my $cwd  = $sftp ? ($sftp->cwd() // '/') : '/';
+                $p = length($p) ? "$cwd/$p" : $cwd;
+            }
+            return ($h, $p);
+        }
+    }
+    return ('localhost', $arg);
+}
+
+sub fqdn ($host) {
+    return $host if $host eq '127.0.0.1';
+    my @uhost = split(/\@/, $host, 2);
+    my $h = $uhost[-1];
+    if ($h =~ /^\d+\.\d+\.\d+\.\d+$/) {
+        my $name = gethostbyaddr(inet_aton($h), AF_INET);
+        $uhost[-1] = $name if $name;
+    } else {
+        my @cols = gethostbyname($h);
+        $uhost[-1] = $cols[0] if $cols[0];
+    }
+    return join('@', @uhost);
+}
+
+sub get_sftp ($host, $cache) {
+    if ($cache->{$host} && $cache->{$host}->ping()) {
+        return $cache->{$host};
+    }
+    local $ENV{SSH_AUTH_SOCK} = $agent_sock if defined $agent_sock;
+    my $ssh_words = split_shell_words($opts{ssh});
+    my $sftp = SftpClient->connect($host, $ssh_words);
+    return undef unless $sftp;
+    $cache->{$host} = $sftp;
+    my $fq = fqdn($host);
+    $cache->{$fq} = $sftp if $fq ne $host;
+    return $sftp;
+}
+
+sub split_shell_words ($str) {
+    my @words;
+    while ($str =~ /\G\s*(?:"((?:\\.|[^"])*)"|'([^']*)'|(\S+))/g) {
+        my $w = defined($1) ? $1 : defined($2) ? $2 : $3;
+        $w =~ s/\\(.)/$1/g if defined $1;
+        push @words, $w;
+    }
+    return \@words;
+}
+
+sub sh_quote ($s) {
+    $s //= '';
+    $s =~ s/'/'\\''/g;
+    return "'$s'";
+}
+
+sub uri_escape ($text) {
+    return $text unless defined $text;
+    $text =~ s{([^A-Za-z0-9\-\._~/])}{sprintf('%%%02X', ord($1))}eg;
+    return $text;
+}
+
+sub uri_unescape ($text) {
+    return $text unless defined $text;
+    $text =~ s/%([0-9A-Fa-f]{2})/chr(hex($1))/eg;
+    return $text;
+}
+
+# ============================================================================
+# Clean-Room Pure-Core SFTP v3 Client
+# ============================================================================
+
+package SftpClient;
+use v5.44;
+use Config;
+use Fcntl qw(:mode);
+use File::Basename qw(basename dirname);
+use File::Path qw(make_path);
+use IPC::Open3;
+use Symbol qw(gensym);
+
+use constant {
+    HAS_64BIT         => ($Config{ivsize} >= 8) ? 1 : 0,
+    SFTP_VERSION      => 3,
+    BLOCK_SIZE        => 32_768,
+
+    FXP_INIT           => 1,
+    FXP_VERSION        => 2,
+    FXP_OPEN           => 3,
+    FXP_CLOSE          => 4,
+    FXP_READ           => 5,
+    FXP_WRITE          => 6,
+    FXP_LSTAT          => 7,
+    FXP_SETSTAT        => 9,
+    FXP_OPENDIR        => 11,
+    FXP_READDIR        => 12,
+    FXP_REMOVE         => 13,
+    FXP_MKDIR          => 14,
+    FXP_RMDIR          => 15,
+    FXP_REALPATH       => 16,
+    FXP_STAT           => 17,
+    FXP_RENAME         => 18,
+    FXP_READLINK       => 19,
+    FXP_SYMLINK        => 20,
+    FXP_STATUS         => 101,
+    FXP_HANDLE         => 102,
+    FXP_DATA           => 103,
+    FXP_NAME           => 104,
+    FXP_ATTRS          => 105,
+    FXP_EXTENDED       => 200,
+    FXP_EXTENDED_REPLY => 201,
+
+    FXF_READ   => 0x01,
+    FXF_WRITE  => 0x02,
+    FXF_APPEND => 0x04,
+    FXF_CREAT  => 0x08,
+    FXF_TRUNC  => 0x10,
+    FXF_EXCL   => 0x20,
+
+    FX_OK      => 0,
+    FX_EOF     => 1,
+
+    ATTR_SIZE      => 0x01,
+    ATTR_UIDGID    => 0x02,
+    ATTR_PERM      => 0x04,
+    ATTR_ACMODTIME => 0x08,
+    ATTR_EXTENDED  => 0x80000000,
+};
+
+sub pack_u64 ($v) {
+    return pack('Q>', $v) if HAS_64BIT;
+    return pack('NN', int($v / 4_294_967_296), $v % 4_294_967_296);
+}
+
+sub unpack_u64 ($buf_ref) {
+    if (HAS_64BIT) {
+        return unpack('Q>', substr($$buf_ref, 0, 8, ''));
+    }
+    my ($hi, $lo) = unpack('NN', substr($$buf_ref, 0, 8, ''));
+    return $hi * 4_294_967_296 + $lo;
+}
+
+sub p_str ($s) {
+    $s //= '';
+    return pack('N', length($s)) . $s;
+}
+
+sub u_u32 ($buf_ref) { unpack('N', substr($$buf_ref, 0, 4, '')) }
+sub u_u8  ($buf_ref) { unpack('C', substr($$buf_ref, 0, 1, '')) }
+
+sub u_str ($buf_ref) {
+    my $len = u_u32($buf_ref);
+    return substr($$buf_ref, 0, $len, '');
+}
+
+sub encode_attrs ($a) {
+    my $flags = 0;
+    my $body  = '';
+    if (defined $a->{size}) {
+        $flags |= ATTR_SIZE;
+        $body  .= pack_u64($a->{size});
+    }
+    if (defined($a->{uid}) && defined($a->{gid})) {
+        $flags |= ATTR_UIDGID;
+        $body  .= pack('NN', $a->{uid}, $a->{gid});
+    }
+    if (defined $a->{perm}) {
+        $flags |= ATTR_PERM;
+        $body  .= pack('N', $a->{perm});
+    }
+    if (defined($a->{atime}) && defined($a->{mtime})) {
+        $flags |= ATTR_ACMODTIME;
+        $body  .= pack('NN', $a->{atime}, $a->{mtime});
+    }
+    return pack('N', $flags) . $body;
+}
+
+sub decode_attrs ($buf_ref) {
+    my $flags = u_u32($buf_ref);
+    my %a;
+    $a{size} = unpack_u64($buf_ref) if $flags & ATTR_SIZE;
+    if ($flags & ATTR_UIDGID) {
+        $a{uid} = u_u32($buf_ref);
+        $a{gid} = u_u32($buf_ref);
+    }
+    $a{perm} = u_u32($buf_ref) if $flags & ATTR_PERM;
+    if ($flags & ATTR_ACMODTIME) {
+        $a{atime} = u_u32($buf_ref);
+        $a{mtime} = u_u32($buf_ref);
+    }
+    if ($flags & ATTR_EXTENDED) {
+        my $n = u_u32($buf_ref);
+        for (1 .. $n) {
+            u_str($buf_ref);
+            u_str($buf_ref);
+        }
+    }
+    return \%a;
+}
+
+sub connect ($class, $host, $ssh_cmd_ref) {
+    my @cmd = (@$ssh_cmd_ref, '-s', $host, 'sftp');
+    my ($in, $out);
+    my $pid = eval { open3($in, $out, '>&STDERR', @cmd) };
+    return undef if $@ || !$pid;
+    binmode $in;
+    binmode $out;
+    $in->autoflush(1);
+
+    my $self = bless {
+        pid       => $pid,
+        in        => $in,
+        out       => $out,
+        next_id   => 1,
+        connected => 1,
+        error     => '',
+        status    => 0,
+        cwd       => undef,
+    }, $class;
+
+    $self->_write_pkt(pack('CN', FXP_INIT, SFTP_VERSION)) or return undef;
+    my ($type, $body) = $self->_read_pkt() or return undef;
+    return undef unless $type == FXP_VERSION;
+    $self->{server_version} = u_u32(\$body);
+    return $self;
+}
+
+sub disconnect ($self) {
+    return unless $self->{connected};
+    $self->{connected} = 0;
+    close $self->{in}  if defined $self->{in};
+    close $self->{out} if defined $self->{out};
+    waitpid($self->{pid}, 0) if defined $self->{pid};
+    $self->{pid} = undef;
+}
+
+sub DESTROY ($self) {
+    local ($?, $!, $@);
+    $self->disconnect();
+}
+
+sub error ($self) { $self->{error} }
+
+sub _write_pkt ($self, $payload) {
+    return 0 unless $self->{connected};
+    my $pkt = pack('N', length($payload)) . $payload;
+    my $off = 0;
+    my $len = length($pkt);
+    while ($off < $len) {
+        my $n = syswrite($self->{in}, $pkt, $len - $off, $off);
+        if (!defined $n) {
+            next if $!{EINTR};
+            $self->{connected} = 0;
+            $self->{error}     = "SFTP write error: $!";
+            return 0;
+        }
+        $off += $n;
+    }
+    return 1;
+}
+
+sub _read_exact ($self, $n) {
+    my $buf = '';
+    while (length($buf) < $n) {
+        my $chunk = '';
+        my $r = sysread($self->{out}, $chunk, $n - length($buf));
+        if (!defined $r) {
+            next if $!{EINTR};
+            $self->{connected} = 0;
+            $self->{error}     = "SFTP read error: $!";
+            return undef;
+        }
+        if ($r == 0) {
+            $self->{connected} = 0;
+            $self->{error}     = 'SFTP connection closed';
+            return undef;
+        }
+        $buf .= $chunk;
+    }
+    return $buf;
+}
+
+sub _read_pkt ($self) {
+    my $hdr = $self->_read_exact(4) // return ();
+    my $len = unpack('N', $hdr);
+    return () if $len < 1 || $len > 4 * 1024 * 1024;
+    my $body = $self->_read_exact($len) // return ();
+    my $type = u_u8(\$body);
+    return ($type, $body);
+}
+
+sub _rpc ($self, $type, $payload) {
+    $self->{error}  = '';
+    $self->{status} = 0;
+    my $id = $self->{next_id}++;
+    $self->_write_pkt(pack('CN', $type, $id) . $payload) or return ();
+    my ($rtype, $body) = $self->_read_pkt() or return ();
+    my $rid = u_u32(\$body);
+    if ($rid != $id) {
+        $self->{error} = "SFTP packet id mismatch ($rid != $id)";
+        return ();
+    }
+    if ($rtype == FXP_STATUS) {
+        my $code = u_u32(\$body);
+        my $msg  = length($body) >= 4 ? u_str(\$body) : '';
+        $self->{status} = $code;
+        $self->{error}  = $msg if $code != FX_OK;
+    }
+    return ($rtype, $body);
+}
+
+sub _ok_status ($self, $type, $payload) {
+    my ($rtype, $body) = $self->_rpc($type, $payload) or return 0;
+    return ($rtype == FXP_STATUS && $self->{status} == FX_OK) ? 1 : 0;
+}
+
+sub ping ($self) {
+    return 0 unless $self->{connected};
+    return defined($self->realpath('.')) ? 1 : 0;
+}
+
+sub cwd ($self) {
+    return $self->{cwd} if defined $self->{cwd};
+    $self->{cwd} = $self->realpath('.');
+    return $self->{cwd};
+}
+
+sub realpath ($self, $path) {
+    my ($rt, $b) = $self->_rpc(FXP_REALPATH, p_str($path)) or return undef;
+    return undef unless $rt == FXP_NAME;
+    my $cnt = u_u32(\$b);
+    return $cnt > 0 ? u_str(\$b) : undef;
+}
+
+sub readlink ($self, $path) {
+    my ($rt, $b) = $self->_rpc(FXP_READLINK, p_str($path)) or return undef;
+    return undef unless $rt == FXP_NAME;
+    my $cnt = u_u32(\$b);
+    return $cnt > 0 ? u_str(\$b) : undef;
+}
+
+sub stat ($self, $path) {
+    my ($rt, $b) = $self->_rpc(FXP_STAT, p_str($path)) or return undef;
+    return $rt == FXP_ATTRS ? decode_attrs(\$b) : undef;
+}
+
+sub lstat ($self, $path) {
+    my ($rt, $b) = $self->_rpc(FXP_LSTAT, p_str($path)) or return undef;
+    return $rt == FXP_ATTRS ? decode_attrs(\$b) : undef;
+}
+
+sub setstat ($self, $path, $attrs) {
+    return $self->_ok_status(FXP_SETSTAT, p_str($path) . encode_attrs($attrs));
+}
+
+sub mkdir ($self, $path, $attrs = {}) {
+    return $self->_ok_status(FXP_MKDIR, p_str($path) . encode_attrs($attrs));
+}
+
+sub rmdir ($self, $path) {
+    return $self->_ok_status(FXP_RMDIR, p_str($path));
+}
+
+sub remove ($self, $path) {
+    return $self->_ok_status(FXP_REMOVE, p_str($path));
+}
+
+sub rename ($self, $old, $new) {
+    return $self->_ok_status(FXP_RENAME, p_str($old) . p_str($new));
+}
+
+sub symlink ($self, $target, $linkpath) {
+    return $self->_ok_status(FXP_SYMLINK, p_str($target) . p_str($linkpath));
+}
+
+sub open ($self, $path, $flags = FXF_READ, $attrs = {}) {
+    my ($rt, $b) = $self->_rpc(FXP_OPEN, p_str($path) . pack('N', $flags) . encode_attrs($attrs)) or return undef;
+    return $rt == FXP_HANDLE ? u_str(\$b) : undef;
+}
+
+sub close ($self, $handle) {
+    return $self->_ok_status(FXP_CLOSE, p_str($handle));
+}
+
+sub read ($self, $handle, $offset, $len = BLOCK_SIZE) {
+    my ($rt, $b) = $self->_rpc(FXP_READ, p_str($handle) . pack_u64($offset) . pack('N', $len)) or return undef;
+    return $rt == FXP_DATA ? u_str(\$b) : ($rt == FXP_STATUS && $self->{status} == FX_EOF ? '' : undef);
+}
+
+sub write ($self, $handle, $offset, $data) {
+    return $self->_ok_status(FXP_WRITE, p_str($handle) . pack_u64($offset) . p_str($data));
+}
+
+sub opendir ($self, $path) {
+    my ($rt, $b) = $self->_rpc(FXP_OPENDIR, p_str($path)) or return undef;
+    return $rt == FXP_HANDLE ? u_str(\$b) : undef;
+}
+
+sub ls ($self, $dir) {
+    my $dh = $self->opendir($dir) or return undef;
+    my @entries;
+    while (1) {
+        my ($rt, $b) = $self->_rpc(FXP_READDIR, p_str($dh)) or last;
+        last if $rt == FXP_STATUS;
+        last unless $rt == FXP_NAME;
+        my $cnt = u_u32(\$b);
+        last if $cnt == 0;
+        for (1 .. $cnt) {
+            my $fn = u_str(\$b);
+            my $ln = u_str(\$b);
+            my $at = decode_attrs(\$b);
+            push @entries, { filename => $fn, longname => $ln, a => $at };
+        }
+    }
+    $self->close($dh);
+    return \@entries;
+}
+
+sub statvfs ($self, $path) {
+    my ($rt, $b) = $self->_rpc(FXP_EXTENDED, p_str('statvfs@openssh.com') . p_str($path)) or return undef;
+    return undef unless $rt == FXP_EXTENDED_REPLY;
+    my %v;
+    for my $k (qw(bsize frsize blocks bfree bavail files ffree favail fsid flag namemax)) {
+        $v{$k} = unpack_u64(\$b);
+    }
+    return \%v;
+}
+
+sub get_content ($self, $path) {
+    my $rfh = $self->open($path, FXF_READ) or return undef;
+    my $out = '';
+    my $off = 0;
+    while (1) {
+        my $chunk = $self->read($rfh, $off, BLOCK_SIZE);
+        last unless defined($chunk) && length($chunk);
+        $out .= $chunk;
+        $off += length($chunk);
+    }
+    $self->close($rfh);
+    return $out;
+}
+
+sub get ($self, $remote, $local) {
+    my $st  = $self->stat($remote);
+    my $rfh = $self->open($remote, FXF_READ) or return 0;
+    my $dir = dirname($local);
+    make_path($dir) unless -d $dir;
+    open(my $fh, '>', $local) or do {
+        $self->{error} = "Cannot open $local: $!";
+        $self->close($rfh);
+        return 0;
+    };
+    binmode $fh;
+    my $off = 0;
+    while (1) {
+        my $chunk = $self->read($rfh, $off, BLOCK_SIZE);
+        if (!defined $chunk) {
+            close $fh;
+            $self->close($rfh);
+            return 0;
+        }
+        last unless length $chunk;
+        print $fh $chunk;
+        $off += length($chunk);
+    }
+    close $fh;
+    $self->close($rfh);
+    if ($st) {
+        chmod($st->{perm} & 07777, $local) if defined $st->{perm};
+        utime($st->{atime}, $st->{mtime}, $local) if defined($st->{atime}) && defined($st->{mtime});
+    }
+    return 1;
+}
+
+sub put ($self, $local, $remote) {
+    open(my $fh, '<', $local) or do {
+        $self->{error} = "Cannot open $local: $!";
+        return 0;
+    };
+    binmode $fh;
+    my @st = CORE::stat($fh);
+    my $rfh = $self->open($remote, FXF_WRITE | FXF_CREAT | FXF_TRUNC) or do {
+        close $fh;
+        return 0;
+    };
+    my $off = 0;
+    while (1) {
+        my $chunk = '';
+        my $n = CORE::read($fh, $chunk, BLOCK_SIZE);
+        last unless $n;
+        if (!$self->write($rfh, $off, $chunk)) {
+            close $fh;
+            $self->close($rfh);
+            return 0;
+        }
+        $off += $n;
+    }
+    close $fh;
+    $self->close($rfh);
+    if (@st) {
+        $self->setstat($remote, { perm => ($st[2] & 07777), atime => $st[8], mtime => $st[9] });
+    }
+    return 1;
+}
+
+sub rget ($self, $remote, $local) {
+    make_path($local) unless -d $local;
+    my $entries = $self->ls($remote) // return 0;
+    for my $e (@$entries) {
+        my $name = $e->{filename};
+        next if $name eq '.' || $name eq '..';
+        my $rsub = ($remote eq '/' ? '' : $remote) . "/$name";
+        my $lsub = "$local/$name";
+        if (S_ISDIR($e->{a}{perm} // 0)) {
+            $self->rget($rsub, $lsub) or return 0;
+        } else {
+            $self->get($rsub, $lsub) or return 0;
+        }
+    }
+    return 1;
+}
+
+sub rput ($self, $local, $remote) {
+    $self->mkdir($remote) unless $self->stat($remote);
+    opendir(my $dh, $local) or return 0;
+    while (defined(my $name = readdir $dh)) {
+        next if $name eq '.' || $name eq '..';
+        my $lsub = "$local/$name";
+        my $rsub = ($remote eq '/' ? '' : $remote) . "/$name";
+        if (-d $lsub) {
+            $self->rput($lsub, $rsub) or do { closedir $dh; return 0 };
+        } else {
+            $self->put($lsub, $rsub) or do { closedir $dh; return 0 };
+        }
+    }
+    closedir $dh;
+    return 1;
+}
+
+sub rremove ($self, $path) {
+    my $st = $self->lstat($path) or return 0;
+    if (S_ISDIR($st->{perm} // 0)) {
+        my $entries = $self->ls($path) // return 0;
+        for my $e (@$entries) {
+            next if $e->{filename} eq '.' || $e->{filename} eq '..';
+            my $sub = ($path eq '/' ? '' : $path) . "/$e->{filename}";
+            $self->rremove($sub) or return 0;
+        }
+        return $self->rmdir($path);
+    }
+    return $self->remove($path);
+}
+
+sub find ($self, $root, %opts) {
+    my $wanted = $opts{wanted};
+    my $follow = $opts{follow_links};
+    my $st = $follow ? $self->stat($root) : $self->lstat($root);
+    return unless $st;
+
+    my $walk;
+    $walk = sub ($path, $a) {
+        my $entry = { filename => $path, a => $a };
+        $wanted->($entry) if $wanted;
+        if (S_ISDIR($a->{perm} // 0)) {
+            my $list = $self->ls($path) // [];
+            my @sorted = $opts{ordered}
+                ? sort { $a->{filename} cmp $b->{filename} } @$list
+                : @$list;
+            for my $e (@sorted) {
+                next if $e->{filename} eq '.' || $e->{filename} eq '..';
+                my $sub = ($path eq '/' ? '' : $path) . "/$e->{filename}";
+                my $sa  = ($follow && S_ISLNK($e->{a}{perm} // 0))
+                    ? ($self->stat($sub) // $e->{a})
+                    : $e->{a};
+                $walk->($sub, $sa);
+            }
+        }
+    };
+    $walk->($root, $st);
+}
+
+sub glob_entries ($self, $pattern, %opts) {
+    return () unless defined($pattern) && length($pattern);
+    my $top = ($pattern =~ m{^/}) ? '/' : '.';
+    my @parts = grep { length } split m{/+}, $pattern;
+    push @parts, '.' unless @parts;
+
+    my @cur = ({ filename => $top, a => $self->stat($top) });
+    for my $idx (0 .. $#parts) {
+        my $part = $parts[$idx];
+        my $is_last = ($idx == $#parts);
+        my $has_wild = ($part =~ /[*?[]/);
+        my @next;
+
+        if ($has_wild) {
+            my $re = glob_to_regex($part);
+            for my $parent (@cur) {
+                my $list = $self->ls($parent->{filename}) // next;
+                for my $e (@$list) {
+                    my $fn = $e->{filename};
+                    next if $fn eq '.' || $fn eq '..';
+                    next unless $fn =~ $re;
+                    my $full = ($parent->{filename} eq '/' ? '' : $parent->{filename}) . "/$fn";
+                    my $a = ($opts{follow_links} || !$is_last) && S_ISLNK($e->{a}{perm} // 0)
+                        ? ($self->stat($full) // $e->{a})
+                        : $e->{a};
+                    next if !$is_last && !S_ISDIR($a->{perm} // 0);
+                    push @next, { filename => $full, a => $a };
+                }
+            }
+        } else {
+            for my $parent (@cur) {
+                my $full = ($parent->{filename} eq '/' ? '' : $parent->{filename}) . "/$part";
+                $full = $part if $parent->{filename} eq '.' && $part ne '.';
+                my $a = ($opts{follow_links} || !$is_last) ? $self->stat($full) : $self->lstat($full);
+                next unless $a;
+                next if !$is_last && !S_ISDIR($a->{perm} // 0);
+                push @next, { filename => $full, a => $a };
+            }
+        }
+        @cur = @next;
+        last unless @cur;
+    }
+    return @cur;
+}
+
+sub glob_paths ($self, $pattern, %opts) {
+    return map { $_->{filename} } $self->glob_entries($pattern, %opts);
+}
+
+sub glob_to_regex ($glob) {
+    my $re = '';
+    my $esc = 0;
+    my $first = 1;
+    while ($glob =~ /\G(.)/gs) {
+        my $c = $1;
+        if ($esc) {
+            $re .= quotemeta($c);
+            $esc = 0;
+            $first = 0;
+            next;
+        }
+        if ($c eq '\\') {
+            $esc = 1;
+            next;
+        }
+        $re .= '(?=[^.])' if $first && $c ne '.';
+        $first = 0;
+        if ($c eq '*') {
+            $re .= '.*';
+        } elsif ($c eq '?') {
+            $re .= '.';
+        } elsif ($c eq '[' && $glob =~ /\G((?:\\.|[^\]])+)\]/gc) {
+            $re .= "[$1]";
+        } else {
+            $re .= quotemeta($c);
+        }
+    }
+    return qr/^$re$/;
+}
+
+1;
